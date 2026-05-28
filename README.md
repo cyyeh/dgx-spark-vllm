@@ -2,7 +2,9 @@
 
 Operational scripts for running [vLLM](https://github.com/vllm-project/vllm) serving
 `nvidia/Gemma-4-31B-IT-NVFP4` on an NVIDIA GB10 DGX Spark, wired up to Simon
-Willison's [`llm`](https://llm.datasette.io/) CLI for chat.
+Willison's [`llm`](https://llm.datasette.io/) CLI for chat and to
+[`codex`](https://github.com/openai/codex) / [`claude-code`](https://github.com/anthropics/claude-code)
+for local coding-agent workflows.
 
 Everything goes through `make`. See `make help` for the full target list.
 
