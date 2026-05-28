@@ -1,17 +1,21 @@
 # vLLM + llm chat CLI — operational Makefile
 # Run `make help` for available targets.
 
-VENV     := .venv
-PY       := $(VENV)/bin/python
-VLLM     := $(VENV)/bin/vllm
-MODEL    := nvidia/Gemma-4-31B-IT-NVFP4
-HOST     := 127.0.0.1
-PORT     := 8000
-LOG      := vllm-serve.log
-PIDFILE  := vllm-serve.pid
-LLM_CONF := $(HOME)/.config/io.datasette.llm/extra-openai-models.yaml
+VENV         := .venv
+PY           := $(VENV)/bin/python
+VLLM         := $(VENV)/bin/vllm
+MODEL        := nvidia/Gemma-4-31B-IT-NVFP4
+SERVED_MODEL := gemma4
+TOOL_PARSER  := gemma4
+HOST         := 127.0.0.1
+PORT         := 8000
+LOG          := vllm-serve.log
+PIDFILE      := vllm-serve.pid
+LLM_CONF     := $(HOME)/.config/io.datasette.llm/extra-openai-models.yaml
+CODEX_LOCAL  := $(CURDIR)/.codex-local
 
-.PHONY: help install serve start wait stop restart status logs chat ask ensure clean
+.PHONY: help install serve start wait stop restart status logs chat ask ensure clean \
+        codex claude-code test-codex test-claude setup-codex
 
 help:
 	@echo "vLLM + llm Makefile"
@@ -24,6 +28,13 @@ help:
 	@echo "  make logs           tail -f $(LOG)"
 	@echo "  make chat           launch 'llm chat -m gemma4' (auto-starts server if down)"
 	@echo "  make ask PROMPT=...   one-shot prompt via llm (auto-starts server if down)"
+	@echo ""
+	@echo "  make codex          launch codex CLI wired to local vllm (no global config touched)"
+	@echo "  make claude-code    launch claude CLI wired to local vllm (no global config touched)"
+	@echo "  make test-codex     non-interactive smoke test through codex -> vllm"
+	@echo "  make test-claude    non-interactive smoke test through claude -> vllm"
+	@echo "  make setup-codex    (re)write $(CODEX_LOCAL)/config.toml"
+	@echo ""
 	@echo "  make clean          remove $(PIDFILE) (keeps $(LOG))"
 
 install:
@@ -52,12 +63,15 @@ start:
 	fi
 	@[ -x $(VLLM) ] || { echo "$(VLLM) not found — run 'make install' first"; exit 1; }
 	@( PATH=$(CURDIR)/$(VENV)/bin:$$PATH nohup $(CURDIR)/$(VLLM) serve $(MODEL) \
+	    --served-model-name $(SERVED_MODEL) $(MODEL) \
 	    --quantization modelopt \
 	    --tensor-parallel-size 1 \
-	    --max-model-len 8192 \
+	    --max-model-len 32768 \
 	    --max-num-batched-tokens 4096 \
 	    --kv-cache-dtype fp8 \
 	    --gpu-memory-utilization 0.85 \
+	    --enable-auto-tool-choice \
+	    --tool-call-parser $(TOOL_PARSER) \
 	    --host $(HOST) --port $(PORT) \
 	    >$(LOG) 2>&1 & echo $$! > $(PIDFILE) )
 	@echo "vllm starting (pid $$(cat $(PIDFILE))) — logs: $(LOG)"
@@ -117,3 +131,69 @@ ensure:
 clean:
 	@rm -f $(PIDFILE)
 	@echo "removed $(PIDFILE); $(LOG) kept (delete manually if desired)"
+
+# --- Coding agents wired to local vLLM -------------------------------------
+# Wrapper-style: env / config is scoped to the spawned process only. Your
+# default `claude` and `codex` invocations keep using the real Anthropic /
+# OpenAI APIs.
+
+setup-codex:
+	@mkdir -p $(CODEX_LOCAL)
+	@printf '%s\n' \
+	  'model = "$(SERVED_MODEL)"' \
+	  'model_provider = "local-vllm"' \
+	  'approval_policy = "on-request"' \
+	  'sandbox_mode = "workspace-write"' \
+	  '' \
+	  '[model_providers.local-vllm]' \
+	  'name = "Local vLLM ($(MODEL))"' \
+	  'base_url = "http://$(HOST):$(PORT)/v1"' \
+	  'wire_api = "responses"' \
+	  'env_key = "OPENAI_API_KEY"' \
+	  > $(CODEX_LOCAL)/config.toml
+	@echo "wrote $(CODEX_LOCAL)/config.toml"
+
+codex: ensure setup-codex
+	@CODEX_HOME=$(CODEX_LOCAL) OPENAI_API_KEY=dummy exec codex
+
+claude-code: ensure
+	@ANTHROPIC_BASE_URL=http://$(HOST):$(PORT) \
+	 ANTHROPIC_API_KEY=dummy \
+	 ANTHROPIC_AUTH_TOKEN=dummy \
+	 ANTHROPIC_DEFAULT_OPUS_MODEL=$(SERVED_MODEL) \
+	 ANTHROPIC_DEFAULT_SONNET_MODEL=$(SERVED_MODEL) \
+	 ANTHROPIC_DEFAULT_HAIKU_MODEL=$(SERVED_MODEL) \
+	 CLAUDE_CODE_MAX_OUTPUT_TOKENS=4096 \
+	 exec claude
+
+test-codex: ensure setup-codex
+	@echo ">>> test-codex: prompting local vllm via codex exec"
+	@set -e; \
+	  out=$$(CODEX_HOME=$(CODEX_LOCAL) OPENAI_API_KEY=dummy \
+	    codex exec --skip-git-repo-check \
+	      "Reply with exactly the two letters: OK" 2>&1); \
+	  printf '%s\n' "$$out" | tail -20; \
+	  echo "---"; \
+	  if printf '%s' "$$out" | grep -q "OK"; then \
+	    echo "PASS: codex round-tripped through local vLLM"; \
+	  else \
+	    echo "FAIL: codex did not produce expected OK"; exit 1; \
+	  fi
+
+test-claude: ensure
+	@echo ">>> test-claude: prompting local vllm via claude -p"
+	@set -e; \
+	  out=$$(ANTHROPIC_BASE_URL=http://$(HOST):$(PORT) \
+	    ANTHROPIC_API_KEY=dummy ANTHROPIC_AUTH_TOKEN=dummy \
+	    ANTHROPIC_DEFAULT_OPUS_MODEL=$(SERVED_MODEL) \
+	    ANTHROPIC_DEFAULT_SONNET_MODEL=$(SERVED_MODEL) \
+	    ANTHROPIC_DEFAULT_HAIKU_MODEL=$(SERVED_MODEL) \
+	    CLAUDE_CODE_MAX_OUTPUT_TOKENS=4096 \
+	    claude --bare -p "Reply with exactly the two letters: OK" 2>&1); \
+	  printf '%s\n' "$$out"; \
+	  echo "---"; \
+	  if printf '%s' "$$out" | grep -q "OK"; then \
+	    echo "PASS: claude-code round-tripped through local vLLM"; \
+	  else \
+	    echo "FAIL: claude-code did not produce expected OK"; exit 1; \
+	  fi
